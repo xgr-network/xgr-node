@@ -1,0 +1,55 @@
+name: XGR Actions artifact inventory
+on:
+  push:
+    branches:
+      - maintenance/ci-artifact-cleanup-20261213
+permissions: {}
+jobs:
+  inventory:
+    if: github.repository == 'xgr-network/xgr-node' && github.event.head_commit.message == 'Run read-only GitHub Actions artifact inventory'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - name: List current Actions artifacts and sizes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -u - <<'PY'
+          import collections
+          import json
+          import os
+          import urllib.request
+
+          url = "https://api.github.com/repos/" + os.environ["GITHUB_REPOSITORY"] + "/actions/artifacts"
+          headers = {
+              "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "xgr-artifact-inventory",
+          }
+          artifacts = {}
+          for page in range(1, 101):
+              request = urllib.request.Request(f"{url}?per_page=100&page={page}", headers=headers)
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  batch = json.load(response)["artifacts"]
+                  next_page = 'rel="next"' in response.headers.get("Link", "")
+              for item in batch:
+                  artifacts[item["id"]] = item
+              if not next_page:
+                  break
+          else:
+              raise RuntimeError("Artifact list exceeds the inventory limit")
+
+          live = [a for a in artifacts.values() if not a["expired"]]
+          groups = collections.defaultdict(list)
+          for item in live:
+              groups[item["name"]].append(item)
+          print("TOTAL", len(live), sum(a["size_in_bytes"] for a in live))
+          for name, items in sorted(groups.items(), key=lambda pair: -sum(a["size_in_bytes"] for a in pair[1]))[:100]:
+              print("GROUP", json.dumps([name, len(items), sum(a["size_in_bytes"] for a in items), min(a["created_at"] for a in items), max(a["created_at"] for a in items)]))
+          for a in sorted(live, key=lambda a: -a["size_in_bytes"])[:120]:
+              run = a.get("workflow_run") or {}
+              print("ITEM", json.dumps([a["id"], a["name"], a["size_in_bytes"], a["created_at"], a["expires_at"], run.get("id"), run.get("head_branch"), run.get("head_sha")]))
+          PY
